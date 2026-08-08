@@ -1,0 +1,14 @@
+{
+  "duration": 12,
+  "trimStart": 0,
+  "background": {
+    "from": "0xF8FAFC",
+    "to": "0xDFF3FF"
+  },
+  "zooms": [
+    { "start": 2.5, "duration": 3.5, "amount": 0.08, "ramp": 0.5 }
+  ],
+  "taps": [
+    { "time": 3, "duration": 0.8, "x": 0.5, "y": 0.4 }
+  ]
+}

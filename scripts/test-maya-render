@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+temporary="$(mktemp -d)"
+trap 'rm -rf "$temporary"' EXIT
+
+ffmpeg -y -hide_banner -loglevel error -f lavfi \
+  -i "testsrc2=size=1206x2622:rate=30:duration=12" \
+  -c:v libx264 -pix_fmt yuv420p "$temporary/capture.mp4"
+"$root/scripts/maya-render" --recipe "$root/examples/headless-recipe.json" \
+  --capture "$temporary/capture.mp4" --output "$temporary/rendered.mp4"
+
+actual="$(ffprobe -v error -select_streams v:0 \
+  -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate \
+  -of csv=p=0 "$temporary/rendered.mp4")"
+expected="h264,1920,1080,yuv420p,30/1"
+test "$actual" = "$expected" || { echo "Unexpected render: $actual" >&2; exit 1; }
+echo "Maya headless renderer smoke test passed"

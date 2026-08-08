@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Deterministic, headless Maya renderer for CI and scripted demos."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRAME = ROOT / "Maya/Assets.xcassets/iphone frames/iPhone 17 Pro - Silver.imageset/iPhone 17 Pro - Silver.png"
+SCREEN_WIDTH = 402
+SCREEN_HEIGHT = 874
+PHONE_WIDTH = 450
+PHONE_HEIGHT = 920
+SCREEN_X = 24
+SCREEN_Y = 23
+CANVAS_WIDTH = 1920
+CANVAS_HEIGHT = 1080
+PHONE_X = (CANVAS_WIDTH - PHONE_WIDTH) // 2
+PHONE_Y = (CANVAS_HEIGHT - PHONE_HEIGHT) // 2
+
+
+def png(path: Path, width: int, height: int, pixels: bytes) -> None:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    rows = b"".join(b"\x00" + pixels[y * width * 4 : (y + 1) * width * 4] for y in range(height))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def rounded_mask(path: Path, radius: int = 60) -> None:
+    data = bytearray()
+    for y in range(SCREEN_HEIGHT):
+        for x in range(SCREEN_WIDTH):
+            dx = max(radius - x, 0, x - (SCREEN_WIDTH - radius - 1))
+            dy = max(radius - y, 0, y - (SCREEN_HEIGHT - radius - 1))
+            alpha = 255 if dx * dx + dy * dy <= radius * radius else 0
+            data.extend((255, 255, 255, alpha))
+    png(path, SCREEN_WIDTH, SCREEN_HEIGHT, bytes(data))
+
+
+def tap_ring(path: Path, size: int = 96) -> None:
+    center = (size - 1) / 2
+    data = bytearray()
+    for y in range(size):
+        for x in range(size):
+            distance = ((x - center) ** 2 + (y - center) ** 2) ** 0.5
+            alpha = 225 if 29 <= distance <= 35 else (48 if distance < 29 else 0)
+            data.extend((255, 255, 255, alpha))
+    png(path, size, size, bytes(data))
+
+
+def envelope(event: dict) -> str:
+    start = float(event["start"])
+    end = start + float(event["duration"])
+    ramp = float(event.get("ramp", 0.55))
+    return (
+        f"min(max((on/30-{start})/{ramp}\\,0)\\,1)"
+        f"*min(max(({end}-on/30)/{ramp}\\,0)\\,1)"
+    )
+
+
+def build_filter(recipe: dict) -> str:
+    duration = float(recipe["duration"])
+    zoom = "1"
+    for event in recipe.get("zooms", []):
+        zoom += f"+{float(event['amount'])}*({envelope(event)})"
+
+    filters = [
+        f"[0:v]trim=start={float(recipe.get('trimStart', 0))}:duration={duration},setpts=PTS-STARTPTS,fps=30,"
+        f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={SCREEN_WIDTH}x{SCREEN_HEIGHT}:fps=30,"
+        "format=rgba[screenraw]",
+        "[2:v]format=gray[mask]",
+        "[screenraw][mask]alphamerge[screen]",
+        f"color=c=black@0.0:s={PHONE_WIDTH}x{PHONE_HEIGHT}:r=30:d={duration},format=rgba[phonebase]",
+        f"[phonebase][screen]overlay=x={SCREEN_X}:y={SCREEN_Y}:format=auto[withscreen]",
+        "[withscreen][1:v]overlay=0:0:format=auto,split=2[phone][shadowbase]",
+        "[shadowbase]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.36,gblur=sigma=24[shadow]",
+        f"gradients=size={CANVAS_WIDTH}x{CANVAS_HEIGHT}:rate=30:duration={duration}:"
+        f"c0={recipe['background']['from']}:c1={recipe['background']['to']}:x0=0:y0=0:x1={CANVAS_WIDTH}:y1={CANVAS_HEIGHT}[bg]",
+        f"[bg][shadow]overlay=x={PHONE_X + 10}:y={PHONE_Y + 18}:format=auto[shadowed]",
+        f"[shadowed][phone]overlay=x={PHONE_X}:y={PHONE_Y}:format=auto[framed]",
+    ]
+
+    taps = recipe.get("taps", [])
+    if taps:
+        split_outputs = "".join(f"[ring{index}]" for index in range(len(taps)))
+        filters.append(f"[3:v]split={len(taps)}{split_outputs}")
+        previous = "framed"
+        for index, tap in enumerate(taps):
+            start = float(tap["time"])
+            length = float(tap.get("duration", 0.8))
+            x = int(PHONE_X + SCREEN_X + float(tap["x"]) * SCREEN_WIDTH - 48)
+            y = int(PHONE_Y + SCREEN_Y + float(tap["y"]) * SCREEN_HEIGHT - 48)
+            filters.append(
+                f"[ring{index}]format=rgba,fade=t=in:st=0:d=0.12:alpha=1,"
+                f"fade=t=out:st={max(length - 0.28, 0.12)}:d=0.28:alpha=1,"
+                f"setpts=PTS+{start}/TB[tap{index}]"
+            )
+            output = "final" if index == len(taps) - 1 else f"tapped{index}"
+            filters.append(
+                f"[{previous}][tap{index}]overlay=x={x}:y={y}:eof_action=pass:"
+                f"enable='between(t,{start},{start + length})'[{output}]"
+            )
+            previous = output
+    else:
+        filters.append("[framed]null[final]")
+
+    return ";".join(filters)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recipe", required=True, type=Path)
+    parser.add_argument("--capture", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("ffmpeg is required (brew install ffmpeg)")
+    if not args.capture.is_file() or not FRAME.is_file():
+        raise SystemExit("Capture or bundled Maya device frame is missing")
+
+    recipe = json.loads(args.recipe.read_text())
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="maya-render-") as directory:
+        temporary = Path(directory)
+        mask = temporary / "screen-mask.png"
+        ring = temporary / "tap-ring.png"
+        rounded_mask(mask)
+        tap_ring(ring)
+        command = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(args.capture),
+            "-loop", "1", "-i", str(FRAME),
+            "-loop", "1", "-i", str(mask),
+            "-loop", "1", "-i", str(ring),
+            "-filter_complex", build_filter(recipe),
+            "-map", "[final]", "-an", "-t", str(float(recipe["duration"])),
+            "-r", "30", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.output),
+        ]
+        subprocess.run(command, check=True)
+
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,6 @@
 {
   "duration": 12,
+  "canvas": { "width": 1920, "height": 1080 },
   "trimStart": 0,
   "presentation": "standalone",
   "tapColor": "0xFFFFFF",

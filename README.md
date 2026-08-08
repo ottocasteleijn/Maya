@@ -106,6 +106,29 @@ open Maya.xcodeproj
 # In Xcode: ⌘R
 ```
 
+### Headless, repeatable rendering
+
+This fork also includes a small command-line renderer for automated demo pipelines.
+It uses Maya's bundled iPhone 17 Pro geometry and frame, while a JSON recipe keeps
+the crop, animated background, device motion, zoom and tap moments versionable:
+
+```bash
+scripts/maya-render \
+  --recipe examples/headless-recipe.json \
+  --capture /path/to/simulator-recording.mp4 \
+  --output /path/to/demo.mp4
+```
+
+The renderer requires `ffmpeg` and exports a silent 1920×1080 H.264 MP4 at 30 fps.
+Keeping capture and presentation separate means a changed app can be recorded again
+without recreating the edit by hand.
+
+Recipes can define both a `standalone` motion profile with an animated entrance and
+a larger `match-cut` profile for joining a real-phone shot. Select a profile without
+duplicating the edit with `--presentation standalone` or `--presentation match-cut`.
+
+Run `scripts/test-maya-render` for a synthetic end-to-end smoke test.
+
 ---
 
 ## 🤝 Contributing — Maya is open source

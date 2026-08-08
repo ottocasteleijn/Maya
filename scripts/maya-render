@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Deterministic, headless Maya renderer for CI and scripted demos."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRAME = ROOT / "Maya/Assets.xcassets/iphone frames/iPhone 17 Pro - Silver.imageset/iPhone 17 Pro - Silver.png"
+SCREEN_WIDTH = 402
+SCREEN_HEIGHT = 874
+PHONE_WIDTH = 450
+PHONE_HEIGHT = 920
+SCREEN_X = 24
+SCREEN_Y = 23
+GROUP_WIDTH = 660
+GROUP_HEIGHT = 1140
+PHONE_GROUP_X = 105
+PHONE_GROUP_Y = 70
+ROTATED_WIDTH = 710
+ROTATED_HEIGHT = 1180
+SHADOW_OFFSET_X = 12
+SHADOW_OFFSET_Y = 24
+SHADOW_SIGMA = 28
+CANVAS_WIDTH = 1920
+CANVAS_HEIGHT = 1080
+
+
+def png(path: Path, width: int, height: int, pixels: bytes) -> None:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    rows = b"".join(b"\x00" + pixels[y * width * 4 : (y + 1) * width * 4] for y in range(height))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def rounded_mask(path: Path, radius: float = 60, inset: float = 2.5) -> None:
+    """Create an antialiased mask inset beneath Maya's physical bezel."""
+    samples = (0.125, 0.375, 0.625, 0.875)
+    left, top = inset, inset
+    right = SCREEN_WIDTH - inset
+    bottom = SCREEN_HEIGHT - inset
+    data = bytearray()
+    for y in range(SCREEN_HEIGHT):
+        for x in range(SCREEN_WIDTH):
+            inside = 0
+            for sample_y in samples:
+                for sample_x in samples:
+                    px, py = x + sample_x, y + sample_y
+                    closest_x = min(max(px, left + radius), right - radius)
+                    closest_y = min(max(py, top + radius), bottom - radius)
+                    if (px - closest_x) ** 2 + (py - closest_y) ** 2 <= radius ** 2:
+                        inside += 1
+            alpha = round(255 * inside / (len(samples) ** 2))
+            data.extend((255, 255, 255, alpha))
+    png(path, SCREEN_WIDTH, SCREEN_HEIGHT, bytes(data))
+
+
+def parse_color(value: str) -> tuple[int, int, int]:
+    cleaned = value.lower().removeprefix("0x").removeprefix("#")
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected a six-digit RGB color, got {value}")
+    return tuple(int(cleaned[index : index + 2], 16) for index in (0, 2, 4))
+
+
+def tap_ring(path: Path, color: str, size: int = 96) -> None:
+    center = (size - 1) / 2
+    red, green, blue = parse_color(color)
+    data = bytearray()
+    for y in range(size):
+        for x in range(size):
+            distance = ((x - center) ** 2 + (y - center) ** 2) ** 0.5
+            alpha = 235 if 29 <= distance <= 35 else (54 if distance < 29 else 0)
+            data.extend((red, green, blue, alpha))
+    png(path, size, size, bytes(data))
+
+
+def validate_geometry() -> None:
+    blur_clearance = SHADOW_SIGMA * 3
+    margins = (
+        PHONE_GROUP_X + SHADOW_OFFSET_X,
+        PHONE_GROUP_Y + SHADOW_OFFSET_Y,
+        GROUP_WIDTH - (PHONE_GROUP_X + SHADOW_OFFSET_X + PHONE_WIDTH),
+        GROUP_HEIGHT - (PHONE_GROUP_Y + SHADOW_OFFSET_Y + PHONE_HEIGHT),
+    )
+    if min(margins) < blur_clearance:
+        raise ValueError(f"Device shadow needs {blur_clearance}px clearance on every side; got {margins}")
+
+
+def escaped_envelope(event: dict, clock: str = "t") -> str:
+    start = float(event["start"])
+    end = start + float(event["duration"])
+    ramp = float(event.get("ramp", 0.45))
+    return (
+        f"min(max(({clock}-{start})/{ramp}\\,0)\\,1)"
+        f"*min(max(({end}-{clock})/{ramp}\\,0)\\,1)"
+    )
+
+
+def screen_filter(recipe: dict) -> str:
+    zoom = "1"
+    for event in recipe.get("zooms", []):
+        zoom += f"+{float(event['amount'])}*({escaped_envelope(event, 'on/30')})"
+    return (
+        f"[0:v]trim=start={float(recipe.get('trimStart', 0))}:duration={float(recipe['duration'])},"
+        f"setpts=PTS-STARTPTS,fps=30,zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':"
+        f"y='ih/2-(ih/zoom/2)':d=1:s={SCREEN_WIDTH}x{SCREEN_HEIGHT}:fps=30,format=rgba[screenraw]"
+    )
+
+
+def background_filters(recipe: dict) -> list[str]:
+    duration = float(recipe["duration"])
+    background = recipe["background"]
+    colors = background["colors"]
+    color_args = ":".join(f"c{index}={color}" for index, color in enumerate(colors))
+    speed = float(background.get("speed", 0.08))
+    glow_colors = background.get("glowColors", list(reversed(colors)))
+    glow_args = ":".join(f"c{index}={color}" for index, color in enumerate(glow_colors))
+    glow_opacity = float(background.get("glowOpacity", 0.36))
+    return [
+        f"gradients=size={CANVAS_WIDTH}x{CANVAS_HEIGHT}:rate=30:duration={duration}:type=linear:"
+        f"nb_colors={len(colors)}:{color_args}:x0=0:y0=0:x1={CANVAS_WIDTH}:y1={CANVAS_HEIGHT}:speed={speed}[bgbase]",
+        f"gradients=size={CANVAS_WIDTH}x{CANVAS_HEIGHT}:rate=30:duration={duration}:type=radial:"
+        f"nb_colors={len(glow_colors)}:{glow_args}:x0=380:y0=180:x1=1580:y1=900:speed={speed * 1.55}[bgglow]",
+        f"[bgbase][bgglow]blend=all_mode=screen:all_opacity={glow_opacity},vignette=PI/8[bg]",
+    ]
+
+
+def motion_expressions(recipe: dict, presentation: str) -> tuple[str, str, str, str]:
+    motion = recipe["deviceMotion"]
+    try:
+        profile = motion["profiles"][presentation]
+    except KeyError as error:
+        raise ValueError(f"Missing deviceMotion profile: {presentation}") from error
+
+    base_scale = float(profile["baseScale"])
+    entry_scale = float(profile.get("entryScale", base_scale))
+    entrance_duration = max(float(profile.get("entranceDuration", 0.01)), 0.01)
+    entry_y = float(profile.get("entryYOffset", 0))
+    progress = f"min(max(t/{entrance_duration}\\,0)\\,1)"
+    ease = f"(1-pow(1-({progress})\\,3)+0.06*sin(PI*({progress})))"
+    scale = f"{entry_scale}+({base_scale}-{entry_scale})*({ease})"
+    x_offset = "0"
+    y_offset = f"{entry_y}*(1-({ease}))"
+    for pulse in motion.get("pulses", []):
+        envelope = escaped_envelope(pulse)
+        scale += f"+{float(pulse.get('scaleDelta', 0))}*({envelope})"
+        x_offset += f"+{float(pulse.get('xDelta', 0))}*({envelope})"
+        y_offset += f"+{float(pulse.get('yDelta', 0))}*({envelope})"
+
+    float_period = float(motion.get("floatPeriod", 5.8))
+    x_offset += f"+{float(motion.get('floatX', 0))}*sin(2*PI*t/{float_period})"
+    y_offset += f"+{float(motion.get('floatY', 0))}*sin(2*PI*t/{float_period * 0.82}+0.7)"
+    rotation = math.radians(float(motion.get("rotationDegrees", 0)))
+    rotation_expression = f"{rotation}*sin(2*PI*t/{float_period * 1.3})"
+    return scale, x_offset, y_offset, rotation_expression
+
+
+def build_filter(recipe: dict, presentation: str) -> str:
+    duration = float(recipe["duration"])
+    filters = [screen_filter(recipe), "[2:v]alphaextract[mask]", "[screenraw][mask]alphamerge[screenmasked]"]
+
+    taps = recipe.get("taps", [])
+    screen_label = "screenmasked"
+    if taps:
+        split_outputs = "".join(f"[ring{index}]" for index in range(len(taps)))
+        filters.append(f"[3:v]split={len(taps)}{split_outputs}")
+        for index, tap in enumerate(taps):
+            start = float(tap["time"])
+            length = float(tap.get("duration", 0.8))
+            x = int(float(tap["x"]) * SCREEN_WIDTH - 48)
+            y = int(float(tap["y"]) * SCREEN_HEIGHT - 48)
+            filters.append(
+                f"[ring{index}]format=rgba,fade=t=in:st=0:d=0.1:alpha=1,"
+                f"fade=t=out:st={max(length - 0.3, 0.1)}:d=0.3:alpha=1,setpts=PTS+{start}/TB[tap{index}]"
+            )
+            output = f"screenwithtap{index}"
+            filters.append(
+                f"[{screen_label}][tap{index}]overlay=x={x}:y={y}:eof_action=pass:"
+                f"enable='between(t,{start},{start + length})'[{output}]"
+            )
+            screen_label = output
+
+    filters.extend([
+        f"color=c=black@0.0:s={PHONE_WIDTH}x{PHONE_HEIGHT}:r=30:d={duration},format=rgba[phonebase]",
+        f"[phonebase][{screen_label}]overlay=x={SCREEN_X}:y={SCREEN_Y}:format=auto[withscreen]",
+        "[withscreen][1:v]overlay=0:0:format=auto,split=2[phonevisible][phoneshadow]",
+        "[phoneshadow]colorchannelmixer=rr=0:gg=0:bb=0:aa=0.42[shadowshape]",
+        f"color=c=black@0.0:s={GROUP_WIDTH}x{GROUP_HEIGHT}:r=30:d={duration},format=rgba[groupbase]",
+        f"[groupbase][shadowshape]overlay=x={PHONE_GROUP_X + SHADOW_OFFSET_X}:"
+        f"y={PHONE_GROUP_Y + SHADOW_OFFSET_Y}:format=auto,gblur=sigma={SHADOW_SIGMA}:steps=3[groupwithshadow]",
+        f"[groupwithshadow][phonevisible]overlay=x={PHONE_GROUP_X}:y={PHONE_GROUP_Y}:format=auto[devicegroup]",
+    ])
+    filters.extend(background_filters(recipe))
+
+    scale, x_offset, y_offset, rotation = motion_expressions(recipe, presentation)
+    filters.extend([
+        f"[devicegroup]rotate=angle='{rotation}':ow={ROTATED_WIDTH}:oh={ROTATED_HEIGHT}:"
+        "c=black@0.0:bilinear=1[rotated]",
+        f"[rotated]scale=w='trunc(iw*({scale})/2)*2':h='trunc(ih*({scale})/2)*2':eval=frame[moving]",
+        f"[bg][moving]overlay=x='(W-w)/2+({x_offset})':y='(H-h)/2+({y_offset})':"
+        "format=auto:eof_action=repeat[final]",
+    ])
+    return ";".join(filters)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recipe", required=True, type=Path)
+    parser.add_argument("--capture", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--presentation", choices=("standalone", "match-cut"))
+    args = parser.parse_args()
+
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("ffmpeg is required (brew install ffmpeg)")
+    if not args.capture.is_file() or not FRAME.is_file():
+        raise SystemExit("Capture or bundled Maya device frame is missing")
+
+    recipe = json.loads(args.recipe.read_text())
+    validate_geometry()
+    presentation = args.presentation or recipe.get("presentation", "standalone")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="maya-render-") as directory:
+        temporary = Path(directory)
+        mask = temporary / "screen-mask.png"
+        ring = temporary / "tap-ring.png"
+        rounded_mask(mask)
+        tap_ring(ring, recipe.get("tapColor", "0xFFFFFF"))
+        command = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(args.capture),
+            "-loop", "1", "-i", str(FRAME),
+            "-loop", "1", "-i", str(mask),
+            "-loop", "1", "-i", str(ring),
+            "-filter_complex", build_filter(recipe, presentation),
+            "-map", "[final]", "-an", "-t", str(float(recipe["duration"])),
+            "-r", "30", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.output),
+        ]
+        subprocess.run(command, check=True)
+
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

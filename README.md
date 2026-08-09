@@ -130,6 +130,10 @@ Recipes can define both a `standalone` motion profile with an animated entrance 
 a larger `match-cut` profile for joining a real-phone shot. Select a profile without
 duplicating the edit with `--presentation standalone` or `--presentation match-cut`.
 
+Set `background.mode` to `transparent` and use a `.mov` output to render a
+device-only ProRes 4444 master with alpha. This keeps the complete bezel and soft
+shadow available for later web or video compositing without baking in a canvas.
+
 Render a directory of versioned chapter recipes in one pass with:
 
 ```bash

@@ -135,6 +135,10 @@ def background_filters(recipe: dict, canvas: tuple[int, int]) -> list[str]:
     duration = float(recipe["duration"])
     width, height = canvas
     background = recipe["background"]
+    if background.get("mode") == "transparent":
+        return [
+            f"color=c=black@0.0:s={width}x{height}:r=30:d={duration},format=rgba[bg]",
+        ]
     colors = background["colors"]
     color_args = ":".join(f"c{index}={color}" for index, color in enumerate(colors))
     speed = float(background.get("speed", 0.08))
@@ -246,6 +250,9 @@ def main() -> None:
     recipe = json.loads(args.recipe.read_text())
     validate_geometry()
     presentation = args.presentation or recipe.get("presentation", "standalone")
+    transparent = recipe.get("background", {}).get("mode") == "transparent"
+    if transparent and args.output.suffix.lower() != ".mov":
+        raise SystemExit("Transparent renders require a .mov output")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="maya-render-") as directory:
         temporary = Path(directory)
@@ -260,10 +267,18 @@ def main() -> None:
             "-loop", "1", "-i", str(mask),
             "-loop", "1", "-i", str(ring),
             "-filter_complex", build_filter(recipe, presentation),
-            "-map", "[final]", "-an", "-t", str(float(recipe["duration"])),
-            "-r", "30", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.output),
+            "-map", "[final]", "-an", "-t", str(float(recipe["duration"])), "-r", "30",
         ]
+        if transparent:
+            command.extend([
+                "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le",
+                "-vendor", "apl0", str(args.output),
+            ])
+        else:
+            command.extend([
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.output),
+            ])
         subprocess.run(command, check=True)
 
     print(args.output)

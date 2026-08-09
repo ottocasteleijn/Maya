@@ -31,8 +31,8 @@ ROTATED_HEIGHT = 1180
 SHADOW_OFFSET_X = 12
 SHADOW_OFFSET_Y = 24
 SHADOW_SIGMA = 28
-CANVAS_WIDTH = 1920
-CANVAS_HEIGHT = 1080
+DEFAULT_CANVAS_WIDTH = 1920
+DEFAULT_CANVAS_HEIGHT = 1080
 
 
 def png(path: Path, width: int, height: int, pixels: bytes) -> None:
@@ -122,9 +122,23 @@ def screen_filter(recipe: dict) -> str:
     )
 
 
-def background_filters(recipe: dict) -> list[str]:
+def canvas_size(recipe: dict) -> tuple[int, int]:
+    canvas = recipe.get("canvas", {})
+    width = int(canvas.get("width", DEFAULT_CANVAS_WIDTH))
+    height = int(canvas.get("height", DEFAULT_CANVAS_HEIGHT))
+    if width < 320 or height < 320 or width % 2 or height % 2:
+        raise ValueError("Canvas width and height must be even integers of at least 320px")
+    return width, height
+
+
+def background_filters(recipe: dict, canvas: tuple[int, int]) -> list[str]:
     duration = float(recipe["duration"])
+    width, height = canvas
     background = recipe["background"]
+    if background.get("mode") == "transparent":
+        return [
+            f"color=c=black@0.0:s={width}x{height}:r=30:d={duration},format=rgba[bg]",
+        ]
     colors = background["colors"]
     color_args = ":".join(f"c{index}={color}" for index, color in enumerate(colors))
     speed = float(background.get("speed", 0.08))
@@ -132,10 +146,11 @@ def background_filters(recipe: dict) -> list[str]:
     glow_args = ":".join(f"c{index}={color}" for index, color in enumerate(glow_colors))
     glow_opacity = float(background.get("glowOpacity", 0.36))
     return [
-        f"gradients=size={CANVAS_WIDTH}x{CANVAS_HEIGHT}:rate=30:duration={duration}:type=linear:"
-        f"nb_colors={len(colors)}:{color_args}:x0=0:y0=0:x1={CANVAS_WIDTH}:y1={CANVAS_HEIGHT}:speed={speed}[bgbase]",
-        f"gradients=size={CANVAS_WIDTH}x{CANVAS_HEIGHT}:rate=30:duration={duration}:type=radial:"
-        f"nb_colors={len(glow_colors)}:{glow_args}:x0=380:y0=180:x1=1580:y1=900:speed={speed * 1.55}[bgglow]",
+        f"gradients=size={width}x{height}:rate=30:duration={duration}:type=linear:"
+        f"nb_colors={len(colors)}:{color_args}:x0=0:y0=0:x1={width}:y1={height}:speed={speed}[bgbase]",
+        f"gradients=size={width}x{height}:rate=30:duration={duration}:type=radial:"
+        f"nb_colors={len(glow_colors)}:{glow_args}:x0={round(width * 0.2)}:y0={round(height * 0.17)}:"
+        f"x1={round(width * 0.82)}:y1={round(height * 0.83)}:speed={speed * 1.55}[bgglow]",
         f"[bgbase][bgglow]blend=all_mode=screen:all_opacity={glow_opacity},vignette=PI/8[bg]",
     ]
 
@@ -172,6 +187,7 @@ def motion_expressions(recipe: dict, presentation: str) -> tuple[str, str, str, 
 
 def build_filter(recipe: dict, presentation: str) -> str:
     duration = float(recipe["duration"])
+    canvas = canvas_size(recipe)
     filters = [screen_filter(recipe), "[2:v]alphaextract[mask]", "[screenraw][mask]alphamerge[screenmasked]"]
 
     taps = recipe.get("taps", [])
@@ -205,7 +221,7 @@ def build_filter(recipe: dict, presentation: str) -> str:
         f"y={PHONE_GROUP_Y + SHADOW_OFFSET_Y}:format=auto,gblur=sigma={SHADOW_SIGMA}:steps=3[groupwithshadow]",
         f"[groupwithshadow][phonevisible]overlay=x={PHONE_GROUP_X}:y={PHONE_GROUP_Y}:format=auto[devicegroup]",
     ])
-    filters.extend(background_filters(recipe))
+    filters.extend(background_filters(recipe, canvas))
 
     scale, x_offset, y_offset, rotation = motion_expressions(recipe, presentation)
     filters.extend([
@@ -234,6 +250,9 @@ def main() -> None:
     recipe = json.loads(args.recipe.read_text())
     validate_geometry()
     presentation = args.presentation or recipe.get("presentation", "standalone")
+    transparent = recipe.get("background", {}).get("mode") == "transparent"
+    if transparent and args.output.suffix.lower() != ".mov":
+        raise SystemExit("Transparent renders require a .mov output")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="maya-render-") as directory:
         temporary = Path(directory)
@@ -248,10 +267,18 @@ def main() -> None:
             "-loop", "1", "-i", str(mask),
             "-loop", "1", "-i", str(ring),
             "-filter_complex", build_filter(recipe, presentation),
-            "-map", "[final]", "-an", "-t", str(float(recipe["duration"])),
-            "-r", "30", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.output),
+            "-map", "[final]", "-an", "-t", str(float(recipe["duration"])), "-r", "30",
         ]
+        if transparent:
+            command.extend([
+                "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le",
+                "-vendor", "apl0", str(args.output),
+            ])
+        else:
+            command.extend([
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.output),
+            ])
         subprocess.run(command, check=True)
 
     print(args.output)

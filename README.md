@@ -119,13 +119,30 @@ scripts/maya-render \
   --output /path/to/demo.mp4
 ```
 
-The renderer requires `ffmpeg` and exports a silent 1920×1080 H.264 MP4 at 30 fps.
-Keeping capture and presentation separate means a changed app can be recorded again
-without recreating the edit by hand.
+The renderer requires `ffmpeg` and exports a silent H.264 MP4 at 30 fps. Recipes
+choose an even canvas of at least 320 px with `canvas.width` and `canvas.height`;
+1920×1080 remains the default. This supports matching 16:9 and 9:16 chapter
+renders without duplicating compositor logic. Keeping capture and presentation
+separate means a changed app can be recorded again without recreating the edit by
+hand.
 
 Recipes can define both a `standalone` motion profile with an animated entrance and
 a larger `match-cut` profile for joining a real-phone shot. Select a profile without
 duplicating the edit with `--presentation standalone` or `--presentation match-cut`.
+
+Set `background.mode` to `transparent` and use a `.mov` output to render a
+device-only ProRes 4444 master with alpha. This keeps the complete bezel and soft
+shadow available for later web or video compositing without baking in a canvas.
+
+Render a directory of versioned chapter recipes in one pass with:
+
+```bash
+scripts/maya-render-chapters \
+  --recipe-dir /path/to/chapter-recipes \
+  --capture /path/to/simulator-recording.mp4 \
+  --output-dir /path/to/chapter-renders \
+  --presentation match-cut
+```
 
 Run `scripts/test-maya-render` for a synthetic end-to-end smoke test.
 

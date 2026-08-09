@@ -12,12 +12,62 @@ ffmpeg -y -hide_banner -loglevel error -f lavfi \
   --capture "$temporary/capture.mp4" --output "$temporary/rendered.mp4"
 "$root/scripts/maya-render" --recipe "$root/examples/headless-recipe.json" \
   --capture "$temporary/capture.mp4" --output "$temporary/match-cut.mp4" --presentation match-cut
+sed 's/"width": 1920, "height": 1080/"width": 1080, "height": 1920/' \
+  "$root/examples/headless-recipe.json" > "$temporary/vertical-recipe.json"
+"$root/scripts/maya-render" --recipe "$temporary/vertical-recipe.json" \
+  --capture "$temporary/capture.mp4" --output "$temporary/vertical.mp4" --presentation match-cut
+python3 - "$root/examples/headless-recipe.json" "$temporary/alpha-recipe.json" <<'PY'
+import json
+import sys
+
+source, destination = sys.argv[1:]
+recipe = json.load(open(source))
+recipe["duration"] = 1
+recipe["canvas"] = {"width": 800, "height": 1280}
+recipe["background"] = {"mode": "transparent"}
+recipe["deviceMotion"]["floatX"] = 0
+recipe["deviceMotion"]["floatY"] = 0
+recipe["deviceMotion"]["rotationDegrees"] = 0
+recipe["deviceMotion"]["pulses"] = []
+for profile in recipe["deviceMotion"]["profiles"].values():
+    profile["baseScale"] = 1
+    profile["entryScale"] = 1
+json.dump(recipe, open(destination, "w"))
+PY
+"$root/scripts/maya-render" --recipe "$temporary/alpha-recipe.json" \
+  --capture "$temporary/capture.mp4" --output "$temporary/device-alpha.mov" --presentation match-cut
+mkdir -p "$temporary/recipes" "$temporary/chapters"
+cp "$root/examples/headless-recipe.json" "$temporary/recipes/example.json"
+"$root/scripts/maya-render-chapters" --recipe-dir "$temporary/recipes" \
+  --capture "$temporary/capture.mp4" --output-dir "$temporary/chapters" --presentation match-cut
+test -s "$temporary/chapters/example.mp4" || { echo "Chapter renderer created no output" >&2; exit 1; }
 
 actual="$(ffprobe -v error -select_streams v:0 \
   -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate \
   -of csv=p=0 "$temporary/rendered.mp4")"
 expected="h264,1920,1080,yuv420p,30/1"
 test "$actual" = "$expected" || { echo "Unexpected render: $actual" >&2; exit 1; }
+vertical="$(ffprobe -v error -select_streams v:0 \
+  -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate \
+  -of csv=p=0 "$temporary/vertical.mp4")"
+test "$vertical" = "h264,1080,1920,yuv420p,30/1" || {
+  echo "Unexpected vertical render: $vertical" >&2
+  exit 1
+}
+alpha="$(ffprobe -v error -select_streams v:0 \
+  -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate \
+  -of csv=p=0 "$temporary/device-alpha.mov")"
+test "$alpha" = "prores,800,1280,yuva444p12le,30/1" || {
+  echo "Unexpected transparent render: $alpha" >&2
+  exit 1
+}
+alpha_minmax="$(ffmpeg -hide_banner -loglevel error -i "$temporary/device-alpha.mov" \
+  -vf 'format=rgba,alphaextract,signalstats,metadata=print:file=-' -frames:v 1 -f null - 2>/dev/null | \
+  awk -F= '/lavfi.signalstats.YMIN/{min=$2}/lavfi.signalstats.YMAX/{max=$2}END{print min "," max}')"
+test "$alpha_minmax" = "0,255" || {
+  echo "Transparent render lacks a useful alpha range: $alpha_minmax" >&2
+  exit 1
+}
 test "$(shasum -a 256 "$temporary/rendered.mp4" | cut -d ' ' -f 1)" != \
   "$(shasum -a 256 "$temporary/match-cut.mp4" | cut -d ' ' -f 1)" || {
   echo "Standalone and match-cut profiles rendered identically" >&2

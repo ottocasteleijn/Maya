@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Render every JSON chapter recipe in a directory with Maya's headless compositor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RENDERER = ROOT / "scripts/maya-render"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recipe-dir", required=True, type=Path)
+    parser.add_argument("--capture", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--presentation", choices=("standalone", "match-cut"))
+    args = parser.parse_args()
+
+    recipes = sorted(args.recipe_dir.glob("*.json"))
+    if not recipes:
+        raise SystemExit(f"No chapter recipes found in {args.recipe_dir}")
+    if not args.capture.is_file():
+        raise SystemExit(f"Capture does not exist: {args.capture}")
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    outputs: list[dict[str, str]] = []
+    for recipe_path in recipes:
+        recipe = json.loads(recipe_path.read_text())
+        chapter_id = recipe.get("chapterId", recipe_path.stem)
+        output = args.output_dir / f"{chapter_id}.mp4"
+        command = [
+            str(RENDERER),
+            "--recipe", str(recipe_path),
+            "--capture", str(args.capture),
+            "--output", str(output),
+        ]
+        if args.presentation:
+            command.extend(["--presentation", args.presentation])
+        subprocess.run(command, check=True)
+        outputs.append({"chapterId": chapter_id, "output": str(output)})
+
+    print(json.dumps(outputs, indent=2))
+
+
+if __name__ == "__main__":
+    main()

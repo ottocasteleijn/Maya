@@ -1,9 +1,11 @@
 {
   "duration": 12,
+  "canvas": { "width": 1920, "height": 1080 },
   "trimStart": 0,
   "presentation": "standalone",
   "tapColor": "0xFFFFFF",
   "background": {
+    "mode": "gradient",
     "colors": ["0x075985", "0x0EA5E9", "0x5EEAD4"],
     "glowColors": ["0x67E8F9", "0x2563EB", "0x0F172A"],
     "glowOpacity": 0.32,
